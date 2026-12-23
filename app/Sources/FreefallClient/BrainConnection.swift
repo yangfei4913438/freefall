@@ -9,6 +9,15 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public var onMedia: ((MediaFrame) -> Void)?
     public var onOpen: (() -> Void)?
     public var onClose: ((String) -> Void)?
+    // MARK: - In-process link (Cereus fork)
+    /// When `onClientEvent` is set this connection is an in-process link to a
+    /// brain in the same process: no socket is opened, messages from the
+    /// client go straight to these closures, and `deliver` feeds the brain's
+    /// messages back. Used by the host's Swift engine; nil keeps upstream
+    /// WebSocket behavior unchanged.
+    public var onClientEvent: ((Envelope) -> Void)?
+    public var onClientMedia: ((MediaFrame) -> Void)?
+    var isLoopback: Bool { onClientEvent != nil }
     var task: URLSessionWebSocketTask?
     lazy var session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
     public private(set) var isOpen = false
@@ -18,6 +27,11 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public init(url: URL) { self.url = url }
 
     public func connect() {
+        if isLoopback {
+            isOpen = true
+            DispatchQueue.main.async { [weak self] in self?.onOpen?() }
+            return
+        }
         let t = session.webSocketTask(with: url)
         t.maximumMessageSize = 16 << 20
         task = t
@@ -26,6 +40,11 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     }
 
     public func close() {
+        if isLoopback {
+            isOpen = false
+            task = nil
+            return
+        }
         task?.cancel(with: .normalClosure, reason: nil)
         isOpen = false
     }
@@ -37,6 +56,10 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
         guard let text = try? env.encoded() else { return }
         sentEvents += 1
         sentTap?(env)
+        if let onClientEvent {
+            onClientEvent(env)
+            return
+        }
         task?.send(.string(text)) { [weak self] err in
             if let err { self?.closed("send failed: \(err.localizedDescription)") }
         }
@@ -44,9 +67,28 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
 
     public func send(media: MediaFrame) {
         sentFrames += 1
+        if let onClientMedia {
+            onClientMedia(media)
+            return
+        }
         task?.send(.data(media.encoded())) { [weak self] err in
             if let err { self?.closed("send failed: \(err.localizedDescription)") }
         }
+    }
+
+    /// In-process link: deliver a brain event to the client (main queue, like
+    /// a WebSocket message).
+    public func deliver(_ env: Envelope) {
+        if Thread.isMainThread {
+            onEvent?(env)
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.onEvent?(env) }
+        }
+    }
+
+    /// In-process link: deliver a brain media frame to the client (main queue).
+    public func deliver(media: MediaFrame) {
+        DispatchQueue.main.async { [weak self] in self?.onMedia?(media) }
     }
 
     func receive() {

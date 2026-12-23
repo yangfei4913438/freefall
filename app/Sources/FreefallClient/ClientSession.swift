@@ -3,7 +3,11 @@ import Foundation
 import FreefallCore
 
 public struct SessionConfig {
+    /// Where the brain runs. Ignored when `brainConnection` is set.
     public var brainURL = URL(string: Freefall.defaultBrainURL)!
+    /// Cereus: an in-process connection for a Swift brain in this process.
+    /// When set, ClientSession skips the WebSocket and talks through it.
+    public var brainConnection: BrainConnection? = nil
     /// Background (acting, pointer untouched) by default; Dry-run on request.
     public var mode: InputMode = .background
     public var driveConsent = false
@@ -110,6 +114,10 @@ public struct SessionEvents {
     public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
     /// A point or ink line was shown on the overlay.
     public var guide: (GuideMark) -> Void = { _ in }
+    /// Cereus: a confirmation request for the host's own UI (e.g. a chat
+    /// card). When set, ClientSession does not show its overlay confirm pill;
+    /// answer with `ClientSession.replyConfirm(confirmID:approved:)`.
+    public var confirm: ((ConfirmRequest) -> Void)? = nil
     public init() {}
 }
 
@@ -214,7 +222,7 @@ public final class ClientSession {
         executor = Executor(mode: config.mode, targetApp: config.targetApp, clock: clock)
         executor.restrictClicksToTarget = config.captureMode.restrictsClicks(targetApp: config.targetApp)
         simulation.targetApp = config.targetApp  // element commands check the target even in dry-run
-        connection = BrainConnection(url: config.brainURL)
+        connection = config.brainConnection ?? BrainConnection(url: config.brainURL)
         history = FrameHistory(staleMs: config.staleMs)
         let browser: () -> URL? = { [weak self] in
             guard let self, let target = self.config.targetApp else { return nil }
@@ -511,6 +519,12 @@ public final class ClientSession {
     public func sendText(_ text: String, replay: Bool = false) {
         resumeInput()
         send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil))
+    }
+
+    /// Cereus: answer a `confirm.request` the host showed (SessionEvents.confirm).
+    public func replyConfirm(confirmID: String, approved: Bool) {
+        guard !stopped else { return }
+        send(EventType.confirmReply, ConfirmReply(confirmID: confirmID, approved: approved))
     }
 
     public func sendAudio(_ chunk: Data, seq: UInt32) {
@@ -1017,6 +1031,11 @@ public final class ClientSession {
     }
 
     func confirm(_ r: ConfirmRequest) {
+        if let handler = events.confirm {
+            events.log("confirmation \(r.confirm_id) sent to host UI")
+            handler(r)
+            return
+        }
         if let o = overlay {
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
