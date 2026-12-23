@@ -29,7 +29,11 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public func connect() {
         if isLoopback {
             isOpen = true
-            DispatchQueue.main.async { [weak self] in self?.onOpen?() }
+            if Thread.isMainThread {
+                onOpen?()
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.onOpen?() }
+            }
             return
         }
         let t = session.webSocketTask(with: url)
